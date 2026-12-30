@@ -22,6 +22,11 @@ import json
 from datetime import datetime
 from sklearn.decomposition import TruncatedSVD
 
+try:  # MLflow is optional: training works without it
+    import mlflow
+except ImportError:
+    mlflow = None
+
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(levelname)s - %(message)s'
@@ -51,14 +56,28 @@ def filter_by_interaction_count(interactions_df, min_user_interactions=2, min_it
 class LightFMTrainer:
     """Train LightFM recommendation model with proper validation"""
     
-    def __init__(self, data_dir: str = "data/processed"):
+    def __init__(self, data_dir: str = "data/processed", output_dir: str = "../Models",
+                 use_mlflow: bool = False, experiment_name: str = "lightfm-recommender",
+                 run_name: str = None):
         """
         Initialize trainer
         
         Args:
             data_dir: Directory containing processed data from ETL
+            output_dir: Directory where model artifacts are written
+            use_mlflow: Track params, per-epoch metrics, test metrics and metadata with MLflow
+            experiment_name: MLflow experiment name (only used when use_mlflow is True)
+            run_name: MLflow run name; always prefixed with "synthetic-" on synthetic data
         """
         self.data_dir = data_dir
+        self.output_dir = output_dir
+        self.use_mlflow = use_mlflow
+        self.experiment_name = experiment_name
+        # make_synthetic_data.py drops this marker, so synthetic runs are always labelled
+        self.is_synthetic = os.path.exists(os.path.join(data_dir, "SYNTHETIC.txt"))
+        self.run_name = run_name or f"lightfm-{datetime.now():%Y%m%d-%H%M%S}"
+        if self.is_synthetic and "synthetic" not in self.run_name.lower():
+            self.run_name = f"synthetic-{self.run_name}"
         self.dataset = None
         self.model = None
         self.best_model = None
@@ -493,6 +512,11 @@ class LightFMTrainer:
                     'gap': gap
                 })
                 
+                self._log_metrics(
+                    {'train_p10': float(train_score), 'val_p10': float(val_score), 'gap': float(gap)},
+                    step=epoch,
+                )
+
                 # Check for improvement
                 status = ""
                 if val_score > best_val_score + 0.0001:
@@ -578,6 +602,39 @@ class LightFMTrainer:
         logger.info("✓ Evaluation completed")
         return metrics
     
+    def evaluate_baselines(self, eval_matrix, train_matrix, k: int = 10) -> Dict:
+        """
+        Reference points for precision@k / recall@k / AUC on the same split.
+
+        - random: expected value of a random ranking (computed exactly, not sampled)
+        - popularity: rank items by number of train interactions
+        - max_precision: best precision@k any model could reach, because most users
+          have fewer than k held-out items
+        """
+        train, held_out = train_matrix.tocsr(), eval_matrix.tocsr()
+        popularity = np.asarray((train > 0).sum(axis=0)).ravel().astype(float)
+        rng = np.random.default_rng(42)
+        rows = []
+        for user in np.flatnonzero(held_out.getnnz(axis=1)):
+            positives = held_out[user].indices
+            scores = popularity + rng.random(len(popularity)) * 1e-6  # random tie-breaking
+            scores[train[user].indices] = -np.inf  # same exclusion as evaluate_model
+            candidates = np.isfinite(scores)
+            n_pos, n_cand = len(positives), int(candidates.sum())
+            hits = np.isin(np.argsort(-scores)[:k], positives).sum()
+            negatives = candidates.copy()
+            negatives[positives] = False
+            neg_sorted = np.sort(scores[negatives])
+            rows.append({
+                f'random_precision@{k}': n_pos / n_cand,
+                f'random_recall@{k}': min(k, n_cand) / n_cand,
+                f'popularity_precision@{k}': hits / k,
+                f'popularity_recall@{k}': hits / n_pos,
+                'popularity_auc': np.searchsorted(neg_sorted, scores[positives]).mean() / len(neg_sorted),
+                f'max_precision@{k}': min(n_pos, k) / k,
+            })
+        return {name: float(v) for name, v in pd.DataFrame(rows).mean().items()}
+
     def save_model(self, output_dir: str = "../Models"):
         """Save trained model and mappings"""
         logger.info(f"\n💾 Saving model to {output_dir}/...")
@@ -618,6 +675,7 @@ class LightFMTrainer:
         # Save metadata
         metadata = {
             'trained_at': datetime.now().isoformat(),
+            'data_type': 'synthetic' if self.is_synthetic else 'unverified',
             'n_users': int(len(self.user_id_map)),
             'n_items': int(len(self.item_id_map)),
             'model_params': self.config,
@@ -631,7 +689,43 @@ class LightFMTrainer:
         
         logger.info(f"\n✓ All artifacts saved in: {output_dir}/")
     
+    def _log_metrics(self, metrics: Dict, step: int = None):
+        """Log metrics to the active MLflow run (no-op when MLflow is off)."""
+        if self.use_mlflow and mlflow is not None:
+            mlflow.log_metrics(metrics, step=step)
+
+    @staticmethod
+    def _mlflow_name(metric: str, prefix: str) -> str:
+        """MLflow rejects '@' in metric names: precision@10 -> test_precision_at_10."""
+        return f"{prefix}_{metric.replace('@', '_at_')}"
+
     def run(self, evaluate: bool = True):
+        """Run the training pipeline, tracked with MLflow when use_mlflow is True."""
+        if not self.use_mlflow:
+            return self._run_pipeline(evaluate)
+        if mlflow is None:
+            raise RuntimeError("use_mlflow=True but mlflow is not installed (pip install mlflow)")
+        mlflow.set_experiment(self.experiment_name)
+        with mlflow.start_run(run_name=self.run_name):
+            mlflow.log_params(self.config)
+            mlflow.set_tags({
+                "data_dir": str(self.data_dir),
+                "data_type": "synthetic" if self.is_synthetic else "unverified",
+            })
+            result = self._run_pipeline(evaluate)
+            best_val = max(h['val_score'] for h in result['training_history'])
+            self._log_metrics({'best_val_p10': float(best_val)})
+            self._log_metrics({self._mlflow_name(k, 'test'): float(v)
+                               for k, v in result['metrics'].items()})
+            for split, values in result['baselines'].items():
+                self._log_metrics({self._mlflow_name(k, f'{split}_baseline'): v
+                                   for k, v in values.items()})
+            metadata_path = os.path.join(self.output_dir, "model_metadata.json")
+            if os.path.exists(metadata_path):
+                mlflow.log_artifact(metadata_path)
+            return result
+
+    def _run_pipeline(self, evaluate: bool = True):
         """Run complete training pipeline"""
         try:
             logger.info("\n" + "="*70)
@@ -668,11 +762,16 @@ class LightFMTrainer:
                     user_features_matrix,
                     item_features_matrix
                 )
+                baselines = {
+                    'val': self.evaluate_baselines(val_matrix, train_matrix),
+                    'test': self.evaluate_baselines(test_matrix, train_matrix),
+                }
             else:
                 metrics = {}
+                baselines = {}
             
             # Step 6: Save model
-            self.save_model()
+            self.save_model(self.output_dir)
             
             logger.info("\n" + "="*70)
             logger.info(" LIGHTFM TRAINING COMPLETED SUCCESSFULLY!")
@@ -681,6 +780,7 @@ class LightFMTrainer:
             return {
                 'model': self.model,
                 'metrics': metrics,
+                'baselines': baselines,
                 'training_history': self.training_history
             }
             
@@ -694,15 +794,32 @@ class LightFMTrainer:
 # ============================================================================
 
 if __name__ == "__main__":
-    # Initialize trainer
-    trainer = LightFMTrainer(data_dir="../data/processed")
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Train the LightFM recommender")
+    parser.add_argument("--data-dir", default="../data/processed")
+    parser.add_argument("--output-dir", default="../Models")
+    parser.add_argument("--mlflow", action="store_true", help="track the run with MLflow")
+    parser.add_argument("--experiment-name", default="lightfm-recommender")
+    parser.add_argument("--run-name", default=None)
+    parser.add_argument("--epochs", type=int, default=100)
+    parser.add_argument("--patience", type=int, default=15)
+    args = parser.parse_args()
+
+    trainer = LightFMTrainer(
+        data_dir=args.data_dir,
+        output_dir=args.output_dir,
+        use_mlflow=args.mlflow,
+        experiment_name=args.experiment_name,
+        run_name=args.run_name,
+    )
     
     trainer.config.update({
-        'no_components': 256,        # Keep small
-        'learning_rate': 0.15,      # Moderate
-        'epochs': 100,               # Will early stop anyway
-        'patience': 15,              # Stop after 5 epochs no improvement
-        'reduce_clip_dims': True,   # Reduce CLIP 512 -> 128
+        'no_components': 256,
+        'learning_rate': 0.15,
+        'epochs': args.epochs,
+        'patience': args.patience,
+        'reduce_clip_dims': True,   # Reduce CLIP 512 -> 64
         'clip_target_dims': 64,
         'test_percentage': 0.1,
         'val_percentage': 0.1
@@ -719,7 +836,15 @@ if __name__ == "__main__":
     for metric, value in result['metrics'].items():
         print(f"   {metric:20s}: {value:.4f}")
     
-    print(f"\nModel saved to: ../Models/")
+    for split, values in result['baselines'].items():
+        print(f"\nBaselines on {split}:")
+        for metric, value in values.items():
+            print(f"   {metric:24s}: {value:.4f}")
+
+    if trainer.is_synthetic:
+        print("\nSYNTHETIC data: these numbers only show that the pipeline runs.")
+
+    print(f"\nModel saved to: {args.output_dir}/")
     print(f"Training history: {len(result['training_history'])} epochs")
     
     # Best validation score

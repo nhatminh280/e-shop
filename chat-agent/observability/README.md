@@ -4,13 +4,15 @@ Self-hosted Prometheus + Grafana stack co-located with the chat-agent on the sam
 
 ---
 
-## Live URLs (production)
+## URLs (after deploying)
+
+The original public deployment has been shut down. Replace `<ec2-host>` with your own instance.
 
 | Service | URL | Auth |
 |---|---|---|
-| **Grafana dashboard** | `http://13.213.105.94:3000/d/chat-agent-prod` | Anonymous viewer enabled — no login needed to view. Admin: `admin` / value of `GRAFANA_ADMIN_PASSWORD` |
-| Prometheus UI | `http://13.213.105.94:9090` | None (network-restricted via SG) |
-| Chat-agent `/metrics` | `http://13.213.105.94:8010/agent/metrics` | None |
+| **Grafana dashboard** | `http://<ec2-host>:3000/d/chat-agent-prod` | Anonymous viewer enabled — no login needed to view. Admin: `admin` / value of `GRAFANA_ADMIN_PASSWORD` |
+| Prometheus UI | `http://<ec2-host>:9090` | None (network-restricted via SG) |
+| Chat-agent `/metrics` | `http://<ec2-host>:8010/agent/metrics` | None |
 
 Open ports `3000` and `9090` in the EC2 security group inbound rules before access works from outside the VPC.
 
@@ -79,11 +81,11 @@ A summary in `prometheus_client` only exports `_sum` and `_count`, not quantiles
 
 ```bash
 # 1. Open the dashboard
-open http://13.213.105.94:3000/d/chat-agent-prod
+open "http://<ec2-host>:3000/d/chat-agent-prod"
 
 # 2. Fire some traffic so panels light up
 for q in "what is your return policy" "show me jackets" "recommend a hoodie" "speak to manager"; do
-  curl -sS -X POST http://13.213.105.94:8010/agent/chat \
+  curl -sS -X POST "http://<ec2-host>:8010/agent/chat" \
     -H 'Content-Type: application/json' \
     -d "{\"sessionId\":\"smoke-$RANDOM\",\"message\":\"$q\"}" > /dev/null
 done
@@ -106,11 +108,11 @@ If a panel still says `No Data` after ~30 seconds, the most common causes are:
 `scripts/deploy-chat-agent.sh` brings up everything in one shot — chat-agent, qdrant, prometheus, grafana — using the names declared in `docker-compose.aws.yml`. Set these env vars before running:
 
 ```bash
-export EC2_HOST=13.213.105.94
+export EC2_HOST="<ec2-host>"
 export SSH_KEY=~/.ssh/recommender-key.pem
 export OPENAI_API_KEY=sk-...
-export BACKEND_BASE_URL=https://eshop-api-5dx33.ondigitalocean.app
-export RECOMMENDER_BASE_URL=http://18.143.45.118:8000
+export BACKEND_BASE_URL="https://<backend-host>"
+export RECOMMENDER_BASE_URL="http://<recommender-host>:8000"
 export GRAFANA_ADMIN_PASSWORD='your-real-password'   # default is 'changeme' — script will warn
 ./scripts/deploy-chat-agent.sh
 ```
@@ -118,14 +120,14 @@ export GRAFANA_ADMIN_PASSWORD='your-real-password'   # default is 'changeme' —
 ### Just restart Grafana / Prometheus on the EC2
 
 ```bash
-ssh -i ~/.ssh/recommender-key.pem ubuntu@13.213.105.94 \
+ssh -i ~/.ssh/recommender-key.pem "ubuntu@<ec2-host>" \
   'cd ~/e-shop/chat-agent && docker compose -f docker-compose.aws.yml restart grafana prometheus'
 ```
 
 ### Inspect Prometheus targets
 
 ```bash
-curl -s http://13.213.105.94:9090/api/v1/targets \
+curl -s "http://<ec2-host>:9090/api/v1/targets" \
   | python3 -c "import json,sys;[print(t['labels']['job'], t['health'], t['scrapeUrl']) for t in json.load(sys.stdin)['data']['activeTargets']]"
 ```
 

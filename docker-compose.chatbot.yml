@@ -2,10 +2,12 @@ services:
   chat-agent:
     build:
       context: ./chat-agent
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
       MOCK_BACKEND: "false"
       BACKEND_BASE_URL: http://api:8080
-      RECOMMENDER_BASE_URL: ${RECOMMENDER_BASE_URL:-http://18.143.45.118:8000}
+      RECOMMENDER_BASE_URL: ${RECOMMENDER_BASE_URL:-http://host.docker.internal:8000}
       RECOMMENDER_TIMEOUT_SECONDS: ${RECOMMENDER_TIMEOUT_SECONDS:-5}
       BACKEND_TIMEOUT_SECONDS: 3
       BACKEND_RETRIES: 1

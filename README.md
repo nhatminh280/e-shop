@@ -1,11 +1,8 @@
 # E-Shop — Full-Stack Commerce Platform with Agentic AI Chatbot
 
-> A production-grade e-commerce reference implementation featuring an **Agentic RAG chatbot** built on LangGraph, a hybrid **content + collaborative recommender** with CLIP embeddings, and full observability from day one.
+> A production-grade e-commerce reference implementation featuring an **Agentic RAG chatbot** built on LangGraph, a **content-based recommender** built on CLIP embeddings, and full observability from day one.
 
 [![Tests](https://img.shields.io/badge/tests-252%20passing-brightgreen)]()
-[![Chat-Agent](https://img.shields.io/badge/chat--agent-live-brightgreen)](http://13.213.105.94:8010/agent/health)
-[![Recommender](https://img.shields.io/badge/recommender-live-brightgreen)](http://18.143.45.118:8000/health)
-[![Backend](https://img.shields.io/badge/backend-live-brightgreen)](https://eshop-api-5dx33.ondigitalocean.app/actuator/health)
 [![License](https://img.shields.io/badge/license-MIT-blue)]()
 
 ---
@@ -15,27 +12,21 @@
 - **Agentic RAG chatbot** — 12-node LangGraph orchestration with intent classification, tool routing, grounding checks, and multi-turn context that survives container restarts.
 - **~70% OpenAI cost reduction** through response caching, LRU-cached intent classification, and confidence-gated grounding checks — without trimming a single prompt.
 - **Production security posture** — per-IP rate limiting, prompt-injection blocklist, output sanitization, and shared circuit breakers for OpenAI + Spring backend.
-- **Hybrid recommender** — CLIP visual+text embeddings for content similarity, LightFM for collaborative signals, served through FastAPI with Redis caching.
+- **Content-based recommender** — CLIP visual+text embeddings for content similarity, served through FastAPI with Redis caching. An experimental LightFM training pipeline (offline only, tracked with MLflow) is included but not integrated into the API.
 - **Full observability stack** — Prometheus + Grafana (8-panel live dashboard), LangSmith LLM tracing, JSON structured logs with PII redaction.
 - **19,350+ product vectors** indexed in Qdrant, sub-100ms cache hits, semantic fallback across the whole catalog.
-- **Deployed live** on AWS EC2 (chat-agent + recommender) and DigitalOcean (Spring API + PostgreSQL).
+- **Previously deployed** on AWS EC2 (chat-agent + recommender) and DigitalOcean (Spring API + PostgreSQL).
 
 ---
 
-## Live Demo
+## Demo
 
-| Service | URL | Note |
-|---|---|---|
-| Chat-agent API | `http://13.213.105.94:8010/agent/chat` | POST endpoint — see `curl` example below |
-| Recommender API | `http://18.143.45.118:8000/health` | Health + docs at `/docs` |
-| Spring backend | `https://eshop-api-5dx33.ondigitalocean.app/actuator/health` | DigitalOcean App Platform |
-| Grafana dashboard | `http://13.213.105.94:3000/d/chat-agent-prod` | Anonymous viewer enabled |
-| Prometheus | `http://13.213.105.94:9090` | Live metrics |
+The public deployment (chat-agent and recommender on AWS EC2, Spring backend on DigitalOcean) has been shut down, so there is no live URL. The project can still be run locally; see [`chat-agent/README.md`](chat-agent/README.md) for the chatbot setup.
 
-Try the chatbot:
+With the stack running locally, try the chatbot:
 
 ```bash
-curl -X POST http://13.213.105.94:8010/agent/chat \
+curl -X POST http://localhost:8010/agent/chat \
   -H 'Content-Type: application/json' \
   -d '{"sessionId":"readme-demo","message":"show me some blue jackets"}'
 ```
@@ -63,7 +54,7 @@ flowchart LR
         Agent --- Qdrant1
     end
     subgraph Rec["Recommender<br/>(AWS EC2)"]
-        RecAPI[FastAPI + CLIP<br/>+ LightFM hybrid]
+        RecAPI[FastAPI + CLIP<br/>content-based]
         Qdrant2[(Qdrant<br/>product variants<br/>512-dim CLIP)]
         RecAPI --- Qdrant2
     end
@@ -93,7 +84,7 @@ flowchart LR
 | **Backend API** | Spring Boot 3.5, Java 21, Flyway, JWT, MinIO, SpringDoc |
 | **Database** | PostgreSQL 17 + pgvector, Redis 7 |
 | **Chat-Agent** | Python 3.12, FastAPI, **LangGraph**, OpenAI gpt-4o-mini, Qdrant, sentence-transformers (MiniLM) |
-| **Recommender** | Python, FastAPI, **CLIP ViT-B/32**, **LightFM**, Qdrant HNSW, LangSmith |
+| **Recommender** | Python, FastAPI, **CLIP ViT-B/32**, Qdrant HNSW, LangSmith; LightFM + MLflow (offline experiments) |
 | **Observability** | **Prometheus**, **Grafana**, **LangSmith**, structured JSON logs with PII redaction |
 | **Deployment** | Docker Compose, AWS EC2 (Singapore), DigitalOcean App Platform |
 
@@ -114,10 +105,10 @@ e-shop/
 │   │   └── tools/          # LangGraph tools (catalog, order, cart, knowledge, recommendation)
 │   ├── observability/      # Grafana provisioning + dashboards
 │   └── tests/              # 252 tests
-├── recomender/             # ETL pipeline + FastAPI serving CLIP + LightFM
+├── recomender/             # ETL pipeline + FastAPI serving CLIP; offline LightFM training
 │   ├── etl/
 │   │   ├── Content_Base_Model/   # CLIP + Qdrant serving
-│   │   └── model_tranning/       # LightFM training
+│   │   └── model_tranning/       # LightFM training (offline, not served)
 │   └── Docker/             # docker-compose for recommender stack
 ├── docs/                   # Architecture + flow docs, deployment guides
 └── scripts/                # Deploy + smoke test + bootstrap scripts
@@ -249,16 +240,16 @@ See [`chat-agent/README.md`](chat-agent/README.md) for local dev setup and [`cha
 
 ## Recommender Service
 
-Independent FastAPI service that combines two recommendation strategies:
+Independent FastAPI service for content-based recommendations, plus an offline collaborative-filtering experiment:
 
-- **Content-based** — CLIP ViT-B/32 embeds product images + text into 512-dim vectors, indexed in Qdrant (HNSW). Used for "similar to this" and semantic text search ("lightweight summer shirt for hiking").
-- **Collaborative** — LightFM hybrid model trained on user-item interaction history. Used for personalized recommendations when user history is available.
+- **Content-based (served)** — CLIP ViT-B/32 embeds product images + text into 512-dim vectors, indexed in Qdrant (HNSW). Used for "similar to this" and semantic text search ("lightweight summer shirt for hiking").
+- **Collaborative (offline experiment, not served)** — LightFM hybrid model with BPR loss, early stopping and MLflow tracking. No API endpoint loads the trained model yet, and the reproducible run uses synthetic interactions, so no quality metrics are claimed. See [`recomender/README.md`](recomender/README.md).
 
 ### Recommender flow
 
 ```mermaid
 flowchart TD
-    subgraph Offline["OFFLINE - Scheduled ETL + Training"]
+    subgraph Offline["OFFLINE - Scheduled ETL + manual LightFM training"]
         direction TB
         Source[(PostgreSQL<br/>products, users<br/>orders, interactions)]
 
@@ -270,8 +261,8 @@ flowchart TD
         CLIP[CLIP Embedder<br/>ViT-B/32 - image + text]
         IndexBuild[Build Qdrant Index<br/>HNSW 512-dim]
 
-        LightFMTrain[LightFM Training<br/>hybrid collaborative + content]
-        ModelArtifact[(LightFM Model .pkl)]
+        LightFMTrain[LightFM Training<br/>run manually, experimental]
+        ModelArtifact[(LightFM Model .pkl<br/>not served yet)]
 
         Source --> ETL
         ETL --> Features
@@ -331,7 +322,7 @@ flowchart TD
 
 Pipeline summary:
 
-1. **Offline** (scheduled) — ETL pulls interactions from PostgreSQL, encodes 19,350+ product variants through CLIP, builds Qdrant index, trains LightFM.
+1. **Offline** (scheduled) — ETL pulls interactions from PostgreSQL, encodes 19,350+ product variants through CLIP, builds Qdrant index. LightFM training is a separate, manually run step whose model is not served yet.
 2. **Online** — FastAPI serves three endpoints:
    - `GET /recommend/{variant_id}` — similar products for a variant
    - `POST /recommend/by-text` — CLIP semantic text search
