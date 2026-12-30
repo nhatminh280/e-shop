@@ -86,6 +86,8 @@ class LightFMTrainer:
         self.user_features_map = {}
         self.item_features_map = {}
         self.training_history = []
+        self.mlflow_run_id = None
+        self.matrices = None  # train/val/test/user_features/item_features of the last run
         
         self.config = {
             'no_components': 128,
@@ -100,6 +102,9 @@ class LightFMTrainer:
             'clip_target_dims': 128,
             'test_percentage': 0.1,
             'val_percentage': 0.1,
+            'use_clip': True,
+            'early_stopping_metric': 'precision@10',  # or 'auc', less noisy on sparse data
+            'eval_every': 1,  # epochs between evaluations; patience counts evaluations
         }
 
     def load_data(self) -> dict:
@@ -204,7 +209,10 @@ class LightFMTrainer:
         variant_id_mapping = data['variant_id_mapping']
         
         # Reduce CLIP dimensions FIRST
-        embeddings_matrix = self.reduce_clip_dimensions(embeddings_matrix)
+        if self.config['use_clip']:
+            embeddings_matrix = self.reduce_clip_dimensions(embeddings_matrix)
+        else:
+            embeddings_matrix = embeddings_matrix[:, :0]
         
         # Initialize LightFM Dataset
         self.dataset = Dataset()
@@ -212,6 +220,8 @@ class LightFMTrainer:
         # Get unique users and items
         unique_users = interactions_df['user_id'].unique()
         unique_items = interactions_df['variant_id'].unique()
+        
+        user_set, item_set = set(unique_users), set(unique_items)  # O(1) membership checks
         
         logger.info(f"Unique users: {len(unique_users)}")
         logger.info(f"Unique items: {len(unique_items)}")
@@ -287,7 +297,7 @@ class LightFMTrainer:
             item_id = row['variant_id']
             weight = row['normalized_score']
             
-            if user_id in unique_users and item_id in unique_items:
+            if user_id in user_set and item_id in item_set:
                 interactions_list.append((user_id, item_id, weight))
         
         interactions_matrix, interaction_weights = self.dataset.build_interactions(
@@ -304,7 +314,7 @@ class LightFMTrainer:
         user_features_list = []
         for _, row in user_features_df.iterrows():
             user_id = row['user_id']
-            if user_id not in unique_users:
+            if user_id not in user_set:
                 continue
             
             features = []
@@ -333,7 +343,7 @@ class LightFMTrainer:
         item_features_list = []
         for _, row in item_features_df.iterrows():
             item_id = row['variant_id']
-            if item_id not in unique_items:
+            if item_id not in item_set:
                 continue
             
             features = []
@@ -467,6 +477,9 @@ class LightFMTrainer:
         )
         
         # Training loop with early stopping
+        stop_on_auc = self.config['early_stopping_metric'] == 'auc'
+        if not stop_on_auc and self.config['early_stopping_metric'] != 'precision@10':
+            raise ValueError(f"Unknown early_stopping_metric: {self.config['early_stopping_metric']}")
         best_val_score = 0.0
         patience_counter = 0
         
@@ -485,8 +498,8 @@ class LightFMTrainer:
                 verbose=False
             )
             
-            # Evaluate every epoch
-            if epoch % 1 == 0 or epoch == 1:
+            # Evaluate every `eval_every` epochs, and always on the last one
+            if epoch % self.config['eval_every'] == 0 or epoch == self.config['epochs']:
                 train_score = precision_at_k(
                     self.model, train_matrix,
                     user_features=user_features_matrix,
@@ -512,15 +525,24 @@ class LightFMTrainer:
                     'gap': gap
                 })
                 
-                self._log_metrics(
-                    {'train_p10': float(train_score), 'val_p10': float(val_score), 'gap': float(gap)},
-                    step=epoch,
-                )
+                epoch_metrics = {'train_p10': float(train_score), 'val_p10': float(val_score), 'gap': float(gap)}
+                stop_score = val_score
+                if stop_on_auc:
+                    stop_score = auc_score(
+                        self.model, val_matrix,
+                        train_interactions=train_matrix,
+                        user_features=user_features_matrix,
+                        item_features=item_features_matrix,
+                        num_threads=num_threads
+                    ).mean()
+                    self.training_history[-1]['val_auc'] = stop_score
+                    epoch_metrics['val_auc'] = float(stop_score)
+                self._log_metrics(epoch_metrics, step=epoch)
 
                 # Check for improvement
                 status = ""
-                if val_score > best_val_score + 0.0001:
-                    best_val_score = val_score
+                if stop_score > best_val_score + 0.0001:
+                    best_val_score = stop_score
                     patience_counter = 0
                     self.best_model = self._copy_model()
                     status = "✓ BEST"
@@ -536,13 +558,13 @@ class LightFMTrainer:
                 # Early stopping
                 if patience_counter >= self.config['patience']:
                     logger.info(f"\n⚠ Early stopping at epoch {epoch}")
-                    logger.info(f"   Best validation P@10: {best_val_score:.4f}")
+                    logger.info(f"   Best validation {self.config['early_stopping_metric']}: {best_val_score:.4f}")
                     break
         
         # Restore best model
         if self.best_model is not None:
             self.model = self.best_model
-            logger.info(f"\n✓ Restored best model (Val P@10: {best_val_score:.4f})")
+            logger.info(f"\n✓ Restored best model (Val {self.config['early_stopping_metric']}: {best_val_score:.4f})")
         
         return self.model
     
@@ -603,8 +625,14 @@ class LightFMTrainer:
         return metrics
     
     def evaluate_baselines(self, eval_matrix, train_matrix, k: int = 10) -> Dict:
+        """Mean over users of baselines_per_user()."""
+        per_user = self.baselines_per_user(eval_matrix, train_matrix, k)
+        return {name: float(v) for name, v in per_user.mean().items()}
+
+    def baselines_per_user(self, eval_matrix, train_matrix, k: int = 10) -> pd.DataFrame:
         """
-        Reference points for precision@k / recall@k / AUC on the same split.
+        Reference points for precision@k / recall@k / AUC on the same split, one row per
+        user with held-out items (same users and order as lightfm.evaluation).
 
         - random: expected value of a random ranking (computed exactly, not sampled)
         - popularity: rank items by number of train interactions
@@ -633,7 +661,7 @@ class LightFMTrainer:
                 'popularity_auc': np.searchsorted(neg_sorted, scores[positives]).mean() / len(neg_sorted),
                 f'max_precision@{k}': min(n_pos, k) / k,
             })
-        return {name: float(v) for name, v in pd.DataFrame(rows).mean().items()}
+        return pd.DataFrame(rows)
 
     def save_model(self, output_dir: str = "../Models"):
         """Save trained model and mappings"""
@@ -706,15 +734,18 @@ class LightFMTrainer:
         if mlflow is None:
             raise RuntimeError("use_mlflow=True but mlflow is not installed (pip install mlflow)")
         mlflow.set_experiment(self.experiment_name)
-        with mlflow.start_run(run_name=self.run_name):
+        with mlflow.start_run(run_name=self.run_name) as run:
+            self.mlflow_run_id = run.info.run_id
             mlflow.log_params(self.config)
             mlflow.set_tags({
                 "data_dir": str(self.data_dir),
                 "data_type": "synthetic" if self.is_synthetic else "unverified",
             })
             result = self._run_pipeline(evaluate)
-            best_val = max(h['val_score'] for h in result['training_history'])
-            self._log_metrics({'best_val_p10': float(best_val)})
+            for key, name in (('val_score', 'best_val_p10'), ('val_auc', 'best_val_auc')):
+                values = [h[key] for h in result['training_history'] if key in h]
+                if values:
+                    self._log_metrics({name: float(max(values))})
             self._log_metrics({self._mlflow_name(k, 'test'): float(v)
                                for k, v in result['metrics'].items()})
             for split, values in result['baselines'].items():
@@ -745,6 +776,12 @@ class LightFMTrainer:
                 test_percentage=self.config['test_percentage'],
                 val_percentage=self.config['val_percentage']
             )
+            
+            self.matrices = {
+                'all': interactions_matrix.tocsr(),
+                'train': train_matrix, 'val': val_matrix, 'test': test_matrix,
+                'user_features': user_features_matrix, 'item_features': item_features_matrix,
+            }
             
             # Step 4: Train model with validation
             self.train_model_with_validation(

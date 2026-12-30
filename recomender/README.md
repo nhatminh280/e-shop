@@ -2,7 +2,7 @@
 
 > **SYNTHETIC:** mọi con số trong file này đến từ dữ liệu **giả lập (synthetic)**. Chúng chỉ chứng minh pipeline chạy được, không chứng minh chất lượng gợi ý, và không được dùng như số liệu thật.
 
-Trạng thái: LightFM được huấn luyện offline. Chưa có API nào trong repo nạp `lightfm_model.pkl`; FastAPI hiện phục vụ gợi ý content-based (CLIP + Qdrant).
+Trạng thái: luồng retrain và endpoint gợi ý theo user đã có, nhưng **chưa có model nào được huấn luyện trên người dùng thật**. Endpoint trả 503 cho đến khi một model vượt qua cổng chất lượng. Backend và giao diện web chưa gọi endpoint này. Các gợi ý đang phục vụ vẫn là content-based (CLIP + Qdrant).
 
 ## Cài đặt (Python 3.12)
 
@@ -59,7 +59,7 @@ Với cấu hình mặc định, model tận dụng được sở thích có s�
 | Đổi loss BPR sang WARP, giữ CLIP | 0.0090 | 0.660 |
 | Giảm lr xuống 0.05 | 0.0020 | 0.507 |
 
-Vấn đề nằm ở sự kết hợp BPR với CLIP bins; đổi một trong hai đều cải thiện rõ. Sở thích synthetic chỉ dựa vào category và màu, nên điều này chưa chứng minh CLIP gây hại trên dữ liệu thật. Ablation chọn epoch theo validation AUC, còn trainer chọn theo validation P@10, vì vậy cùng cấu hình mặc định lại có hai giá trị P@10 (0.0036 và 0.0008). Mọi kết quả chỉ chạy với một seed. Oracle và ablation là script chạy một lần, không nằm trong repo; ablation được lưu trong experiment `lightfm-synthetic-ablation`.
+Trên bộ này, đổi một trong hai (loss hoặc CLIP bins) đều cải thiện rõ. Nhưng CLIP bins không phải nguyên nhân duy nhất: khi retrain từ một database thử nghiệm, cũng synthetic nhưng không có user feature, BPR + CLIP đạt validation AUC 0.642 (bỏ CLIP: 0.669, WARP: 0.648). Các user feature ngẫu nhiên trong `hidden_prefs` nhiều khả năng cũng góp phần gây nhiễu; điều này chưa được tách riêng để kiểm chứng. Sở thích synthetic chỉ dựa vào category và màu, nên điều này chưa chứng minh CLIP gây hại trên dữ liệu thật. Ablation chọn epoch theo validation AUC, còn trainer chọn theo validation P@10, vì vậy cùng cấu hình mặc định lại có hai giá trị P@10 (0.0036 và 0.0008). Mọi kết quả chỉ chạy với một seed. Oracle và ablation là script chạy một lần, không nằm trong repo; ablation được lưu trong experiment `lightfm-synthetic-ablation`.
 
 ## Hạn chế đã biết
 
@@ -68,49 +68,59 @@ Vấn đề nằm ở sự kết hợp BPR với CLIP bins; đổi một trong h
 - `preferred_*` trong ETL được tính từ toàn bộ đơn hàng trước khi chia tập, nên có nguy cơ data leakage.
 - `num_threads=4` khiến kết quả thay đổi nhẹ giữa các lần chạy.
 
-## Chạy trên dữ liệu thật
+## Retrain trên dữ liệu thật
 
-Không chạy thẳng `etl_pipeline.py`: nó ghi đè `data/processed`, `TRUNCATE` hai bảng feature trong database, và không lọc sự kiện thiếu `user_id`/`variant_id` (wishlist, rating, khách ẩn danh), khiến trainer dừng với `Null variant_id found`. Đoạn dưới chỉ đọc database và ghi ra thư mục mới. Phần nối SKU đã được thử với file seed trong repo; phần truy vấn database **chưa được chạy thử** vì chưa có database nào có dữ liệu. Chạy từ `recomender/etl`, cần `pip install psycopg2-binary`:
-
-```python
-import os, pickle, shutil
-import numpy as np, pandas as pd, psycopg2
-from etl_pipeline import ETLPipeline
-
-out = "data/real/2026-01"
-etl = ETLPipeline({})
-etl.conn = psycopg2.connect(os.environ["DATABASE_URL"])
-etl.conn.set_session(readonly=True)
-
-ids = np.load("data/processed/variant_ids.npy", allow_pickle=False)
-items = pd.read_csv("data/processed/item_features.csv")
-events = etl.build_interaction_matrix(lookback_days=3650).dropna(subset=["user_id", "variant_id"])
-db_variants = pd.read_sql("SELECT id::text AS db_id, variant_sku FROM product_variants", etl.conn)
-
-# UUID của variant thay đổi theo từng lần seed, còn SKU thì không: đổi sang UUID mà embedding dùng.
-joined = db_variants.merge(items[["variant_id", "variant_sku"]], on="variant_sku")
-events["variant_id"] = events["variant_id"].map(dict(zip(joined["db_id"], joined["variant_id"])))
-known = events["variant_id"].isin(ids)
-print(f"{known.sum()}/{len(events)} tương tác khớp với embedding")
-assert known.mean() > 0.9, "Quá ít tương tác khớp embedding: kiểm tra lại variant_sku"
-users = etl.extract_user_features()
-
-os.makedirs(out)  # báo lỗi nếu đã tồn tại, để không ghi đè
-events[known].to_pickle(f"{out}/interactions.pkl")
-users.to_pickle(f"{out}/user_features.pkl")
-items.to_pickle(f"{out}/item_features.pkl")
-for name in ("clip_item_embeddings.npy", "variant_ids.npy"):
-    shutil.copy(f"data/processed/{name}", out)
-with open(f"{out}/variant_id_mapping.pkl", "wb") as f:
-    pickle.dump({v: i for i, v in enumerate(ids.tolist())}, f)
+```
+PostgreSQL → xuất dữ liệu (chỉ đọc) → đủ dữ liệu? → train 3 cấu hình → chọn theo validation AUC
+           → cổng chất lượng trên tập test → publish → API tự nạp model mới
 ```
 
-Sau đó huấn luyện, từ `recomender/etl/data/mlflow` với `MLFLOW_TRACKING_URI` như trên:
+Cần thêm `pip install psycopg2-binary python-dotenv`. Phải khai báo database, vì mặc định trong `config.py` khác với file compose:
 
 ```bash
-python ../../model_tranning/LightFM_tranning.py --data-dir ../real/2026-01 \
-    --output-dir ../real_models/2026-01 \
-    --mlflow --experiment-name lightfm-real --run-name real-2026-01
+mkdir -p recomender/etl/data/mlflow
+cd recomender/etl/data/mlflow          # MLflow ghi artifact vào ./mlruns của thư mục hiện tại
+export DB_HOST=localhost DB_PORT=5433 DB_NAME=eshop DB_USER=app DB_PASSWORD=...
+export MLFLOW_TRACKING_URI="sqlite:///$PWD/mlflow.db"
+python ../../model_tranning/retrain.py --mlflow
 ```
 
-Cảnh báo: `scripts/load_patagonia_seed.sh` chạy `clean_catalog.sql` trước khi nạp seed. Đừng chạy script này trên database đang có tương tác cần giữ.
+Dòng cuối in ra JSON với `status`:
+
+| status | Ý nghĩa |
+|---|---|
+| `skipped` | Chưa đủ dữ liệu: mặc định cần 100 user có từ 3 tương tác và 1.000 tương tác. Chạy lại sau |
+| `rejected` | Đã train nhưng không hơn baseline đủ rõ. Model đang dùng giữ nguyên |
+| `promoted` | Model mới được đưa vào dùng |
+
+Cổng chất lượng yêu cầu AUC trên tập test hơn baseline tốt nhất (popularity hoặc 0.5) ít nhất 0.02, tính ở cận dưới của khoảng tin cậy bootstrap 95%. Ngưỡng 100/1.000/0.02 là kinh nghiệm, chỉnh bằng `--min-users`, `--min-interactions`, `--margin`. Tập test được chia ngẫu nhiên, không theo thời gian.
+
+Mỗi lần chạy tạo một thư mục trong `etl/data/lightfm/<version>/`; `current.json` trỏ tới bản đang dùng. Muốn quay lại bản cũ thì sửa `version` trong file đó. Thư mục cũ không tự bị xóa.
+
+Khác với `etl_pipeline.py` (ghi đè `data/processed` và `TRUNCATE` hai bảng feature), bước xuất dữ liệu chỉ đọc database. Nó giữ `variant_id` của database và nối CLIP embedding qua `variant_sku`, vì UUID thay đổi mỗi lần seed. Nó cũng không dùng các cột `preferred_*`, tránh data leakage.
+
+### Sự kiện nào được dùng
+
+Chỉ sự kiện có cả `user_id` và `variant_id`. Hiện web gửi lượt xem trang sản phẩm **không kèm** `variantId` (chỉ có khi khách chọn màu và size); wishlist và rating cũng vậy. Các sự kiện này bị bỏ qua, và số lượng được in trong `export.events_by_type`.
+
+### API
+
+`GET /recommend/user/{user_id}?k=10` trả về `source` là `lightfm`, hoặc `popularity` nếu model chưa biết user. API chỉ cần `numpy`, không cần `lightfm`. Đường dẫn model đổi được bằng `LIGHTFM_MODEL_ROOT`. Service không có xác thực, nên chỉ cho backend gọi, không mở ra trình duyệt.
+
+### Chạy định kỳ
+
+Bật `lightfm.enabled` trong `Docker/scheduler_config.json` (mặc định tắt, hằng tuần). `scheduler.py` chỉ đọc file này khi có `--config`. Docker image hiện chưa cài `lightfm`; nếu LightFM nằm ở venv riêng, thêm `"python": "/đường/dẫn/venv/bin/python"` vào mục `lightfm`. Chạy scheduler trong Docker chưa được thử.
+
+### Giới hạn
+
+- Mua hàng và xem hàng vẫn có trọng số như nhau khi train.
+- Món đã xem và biến thể còn bán được chốt tại lúc train; thay đổi sau đó chỉ có hiệu lực ở lần retrain kế tiếp.
+
+### Test
+
+```bash
+python -m pytest recomender/etl/model_tranning/test_lightfm_mlflow.py recomender/etl/model_tranning/test_retrain.py
+cd recomender && python -m pytest etl/Content_Base_Model/tests   # cần fastapi, httpx, redis, qdrant-client
+```
+
+Cảnh báo: `scripts/load_patagonia_seed.sh` chạy `TRUNCATE ... CASCADE` trên bảng sản phẩm, xóa luôn các tương tác. Đừng chạy trên database cần giữ dữ liệu.

@@ -256,6 +256,30 @@ class QdrantIndexTask(PipelineTask):
         }
 
 
+class LightFMRetrainTask(PipelineTask):
+    """Retrain LightFM and publish it if it passes the quality gate."""
+    
+    def __init__(self, python: str = None, mlflow: bool = False):
+        super().__init__("LightFM_Retrain")
+        self.python = python or sys.executable  # lightfm may live in its own venv
+        self.mlflow = mlflow
+    
+    def execute(self) -> Dict[str, Any]:
+        etl_dir = Path(__file__).resolve().parent
+        script = etl_dir / "model_tranning" / "retrain.py"
+        workdir = etl_dir / "data" / "mlflow"  # MLflow writes ./mlruns; keep it out of the source
+        workdir.mkdir(parents=True, exist_ok=True)
+        command = [self.python, str(script)] + (["--mlflow"] if self.mlflow else [])
+        result = subprocess.run(command, capture_output=True, text=True, cwd=workdir)
+        if result.returncode != 0:
+            raise RuntimeError(f"LightFM retraining failed:\n{result.stderr[-4000:]}")
+        
+        summary = json.loads(result.stdout.strip().splitlines()[-1])
+        logger.info(f"LightFM retraining: {summary['status']} ({summary.get('reason', 'published')})")
+        # "status" is overwritten by PipelineTask.run(), so keep the outcome separately
+        return {'outcome': summary['status'], 'summary': summary}
+
+
 class HealthCheckTask(PipelineTask):
     """System Health Check Task"""
     
@@ -351,6 +375,11 @@ class PipelineScheduler:
                 'enabled': True,
                 'schedule': 'after_bert',
             },
+            'lightfm': {
+                'enabled': False,  # needs lightfm installed, see recomender/README.md
+                'schedule': 'weekly',
+                'time': '03:30',
+            },
             'health_check': {
                 'enabled': True,
                 'schedule': 'hourly',
@@ -380,6 +409,14 @@ class PipelineScheduler:
         # Qdrant Index Task
         if self.config.get('qdrant_index', {}).get('enabled', False):
             self.tasks['qdrant_index'] = QdrantIndexTask()
+        
+        # LightFM Retrain Task (older config files have no 'lightfm' section)
+        lightfm = self.config.get('lightfm', {})
+        if lightfm.get('enabled', False):
+            self.tasks['lightfm'] = LightFMRetrainTask(
+                python=lightfm.get('python'),
+                mlflow=lightfm.get('mlflow', False)
+            )
         
         # Health Check Task
         if self.config['health_check']['enabled']:
@@ -434,6 +471,13 @@ class PipelineScheduler:
             elif self.config['etl']['schedule'] == 'weekly':
                 schedule.every().monday.at(schedule_time).do(self.run_full_pipeline)
                 logger.info(f"ETL scheduled weekly (Monday) at {schedule_time}")
+        
+        # LightFM Schedule: separate from the full pipeline, so neither can block the other
+        if 'lightfm' in self.tasks:
+            lightfm = self.config['lightfm']
+            every = schedule.every().day if lightfm.get('schedule') == 'daily' else schedule.every().monday
+            every.at(lightfm.get('time', '03:30')).do(self.run_task, 'lightfm')
+            logger.info(f"LightFM retraining scheduled {lightfm.get('schedule', 'weekly')}")
         
         # Health Check Schedule
         if self.config['health_check']['enabled']:
@@ -530,7 +574,7 @@ Examples:
     parser.add_argument('--run-once', action='store_true',
                        help='Run full pipeline once and exit')
     parser.add_argument('--task', type=str,
-                       help='Run specific task: etl, clip_embedding, bert_hybrid, qdrant_index, health_check')
+                       help='Run specific task: etl, clip_embedding, bert_hybrid, qdrant_index, lightfm, health_check')
     parser.add_argument('--daemon', action='store_true',
                        help='Run as daemon with scheduled jobs')
     parser.add_argument('--config', type=str,

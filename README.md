@@ -12,7 +12,7 @@
 - **Agentic RAG chatbot** — 12-node LangGraph orchestration with intent classification, tool routing, grounding checks, and multi-turn context that survives container restarts.
 - **~70% OpenAI cost reduction** through response caching, LRU-cached intent classification, and confidence-gated grounding checks — without trimming a single prompt.
 - **Production security posture** — per-IP rate limiting, prompt-injection blocklist, output sanitization, and shared circuit breakers for OpenAI + Spring backend.
-- **Content-based recommender** — CLIP visual+text embeddings for content similarity, served through FastAPI with Redis caching. An experimental LightFM training pipeline (offline only, tracked with MLflow) is included but not integrated into the API.
+- **Content-based recommender** — CLIP visual+text embeddings for content similarity, served through FastAPI with Redis caching. A LightFM retraining pipeline (MLflow tracking, quality gate, versioned models) feeds a per-user endpoint that activates once a model passes the gate; no model trained on real users has been published yet.
 - **Full observability stack** — Prometheus + Grafana (8-panel live dashboard), LangSmith LLM tracing, JSON structured logs with PII redaction.
 - **19,350+ product vectors** indexed in Qdrant, sub-100ms cache hits, semantic fallback across the whole catalog.
 - **Previously deployed** on AWS EC2 (chat-agent + recommender) and DigitalOcean (Spring API + PostgreSQL).
@@ -84,7 +84,7 @@ flowchart LR
 | **Backend API** | Spring Boot 3.5, Java 21, Flyway, JWT, MinIO, SpringDoc |
 | **Database** | PostgreSQL 17 + pgvector, Redis 7 |
 | **Chat-Agent** | Python 3.12, FastAPI, **LangGraph**, OpenAI gpt-4o-mini, Qdrant, sentence-transformers (MiniLM) |
-| **Recommender** | Python, FastAPI, **CLIP ViT-B/32**, Qdrant HNSW, LangSmith; LightFM + MLflow (offline experiments) |
+| **Recommender** | Python, FastAPI, **CLIP ViT-B/32**, Qdrant HNSW, LangSmith; LightFM + MLflow (gated retraining) |
 | **Observability** | **Prometheus**, **Grafana**, **LangSmith**, structured JSON logs with PII redaction |
 | **Deployment** | Docker Compose, AWS EC2 (Singapore), DigitalOcean App Platform |
 
@@ -105,10 +105,10 @@ e-shop/
 │   │   └── tools/          # LangGraph tools (catalog, order, cart, knowledge, recommendation)
 │   ├── observability/      # Grafana provisioning + dashboards
 │   └── tests/              # 252 tests
-├── recomender/             # ETL pipeline + FastAPI serving CLIP; offline LightFM training
+├── recomender/             # ETL pipeline + FastAPI serving CLIP; LightFM retraining
 │   ├── etl/
 │   │   ├── Content_Base_Model/   # CLIP + Qdrant serving
-│   │   └── model_tranning/       # LightFM training (offline, not served)
+│   │   └── model_tranning/       # LightFM export, retraining, quality gate
 │   └── Docker/             # docker-compose for recommender stack
 ├── docs/                   # Architecture + flow docs, deployment guides
 └── scripts/                # Deploy + smoke test + bootstrap scripts
@@ -240,16 +240,16 @@ See [`chat-agent/README.md`](chat-agent/README.md) for local dev setup and [`cha
 
 ## Recommender Service
 
-Independent FastAPI service for content-based recommendations, plus an offline collaborative-filtering experiment:
+Independent FastAPI service for content-based recommendations, plus a gated collaborative-filtering pipeline:
 
 - **Content-based (served)** — CLIP ViT-B/32 embeds product images + text into 512-dim vectors, indexed in Qdrant (HNSW). Used for "similar to this" and semantic text search ("lightweight summer shirt for hiking").
-- **Collaborative (offline experiment, not served)** — LightFM hybrid model with BPR loss, early stopping and MLflow tracking. No API endpoint loads the trained model yet, and the reproducible run uses synthetic interactions, so no quality metrics are claimed. See [`recomender/README.md`](recomender/README.md).
+- **Collaborative (inactive until a model is published)** — LightFM retraining from PostgreSQL events: export, data-sufficiency check, three candidate configurations, and a quality gate that publishes a model only if its test AUC reliably beats popularity and random baselines. `GET /recommend/user/{user_id}` serves the published model. It has only been exercised with synthetic interactions, so no quality metrics are claimed, and the storefront does not call it yet. See [`recomender/README.md`](recomender/README.md).
 
 ### Recommender flow
 
 ```mermaid
 flowchart TD
-    subgraph Offline["OFFLINE - Scheduled ETL + manual LightFM training"]
+    subgraph Offline["OFFLINE - Scheduled ETL + opt-in LightFM retraining"]
         direction TB
         Source[(PostgreSQL<br/>products, users<br/>orders, interactions)]
 
@@ -261,8 +261,8 @@ flowchart TD
         CLIP[CLIP Embedder<br/>ViT-B/32 - image + text]
         IndexBuild[Build Qdrant Index<br/>HNSW 512-dim]
 
-        LightFMTrain[LightFM Training<br/>run manually, experimental]
-        ModelArtifact[(LightFM Model .pkl<br/>not served yet)]
+        LightFMTrain[LightFM Retraining<br/>+ quality gate]
+        ModelArtifact[(Versioned LightFM bundle<br/>none published yet)]
 
         Source --> ETL
         ETL --> Features
@@ -270,7 +270,7 @@ flowchart TD
         ImageDL --> CSV
         Features --> CSV
         CSV --> CLIP
-        CSV --> LightFMTrain
+        Source --> LightFMTrain
         CLIP --> IndexBuild
         LightFMTrain --> ModelArtifact
     end
@@ -322,11 +322,12 @@ flowchart TD
 
 Pipeline summary:
 
-1. **Offline** (scheduled) — ETL pulls interactions from PostgreSQL, encodes 19,350+ product variants through CLIP, builds Qdrant index. LightFM training is a separate, manually run step whose model is not served yet.
-2. **Online** — FastAPI serves three endpoints:
+1. **Offline** (scheduled) — ETL pulls interactions from PostgreSQL, encodes 19,350+ product variants through CLIP, builds Qdrant index. LightFM retraining is a separate, opt-in job.
+2. **Online** — FastAPI serves four endpoints:
    - `GET /recommend/{variant_id}` — similar products for a variant
    - `POST /recommend/by-text` — CLIP semantic text search
    - `POST /recommend/batch` — bulk lookup
+   - `GET /recommend/user/{user_id}` — personalized, returns 503 until a LightFM model is published
 
 Redis caches results (TTL 1h). See [`recomender/`](recomender/) for training + deploy specifics.
 

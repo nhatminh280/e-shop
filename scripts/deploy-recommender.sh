@@ -30,6 +30,7 @@ SSH_OPTS=(-i "$SSH_KEY" -o StrictHostKeyChecking=accept-new)
 FILES=(
   "recomender/etl/Content_Base_Model/recommendation_api.py"
   "recomender/etl/Content_Base_Model/qdrant_vector_store.py"
+  "recomender/etl/Content_Base_Model/user_recommender.py"
   "recomender/etl/Content_Base_Model/tests/__init__.py"
   "recomender/etl/Content_Base_Model/tests/test_recommendation_by_text.py"
 )

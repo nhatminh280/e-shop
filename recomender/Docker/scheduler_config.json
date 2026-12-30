@@ -23,6 +23,12 @@
     "schedule": "after_bert",
     "description": "Rebuild Qdrant collection after hybrid embeddings"
   },
+  "lightfm": {
+    "enabled": false,
+    "schedule": "weekly",
+    "time": "03:30",
+    "description": "Retrain LightFM and publish it if it beats the baselines (needs lightfm installed)"
+  },
   "health_check": {
     "enabled": true,
     "schedule": "hourly",

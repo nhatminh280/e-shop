@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from .qdrant_vector_store import QdrantConfig, QdrantVectorStore
 from .scheduler_api import get_scheduler_monitor
+from .user_recommender import UserRecommender
 
 from functools import lru_cache
 
@@ -73,6 +74,26 @@ class TextSearchRequest(BaseModel):
 class TextSearchResponse(BaseModel):
     query: str
     recommendations: list[RecommendationItem]
+    response_time_ms: float
+    total_results: int
+
+
+class UserRecommendationItem(BaseModel):
+    variant_id: str
+    score: float  # only meaningful for ordering within one response
+    product_id: str | None = None
+    product_name: str | None = None
+    category_name: str | None = None
+    price: float | None = None
+    image_path: str | None = None
+
+
+class UserRecommendationResponse(BaseModel):
+    user_id: str
+    source: str  # "lightfm", or "popularity" when the user is unknown to the model
+    model_version: str
+    data_type: str
+    recommendations: list[UserRecommendationItem]
     response_time_ms: float
     total_results: int
 
@@ -179,6 +200,7 @@ class RedisCacheManager:
 
 vector_store: QdrantVectorStore | None = None
 cache_manager: RedisCacheManager | None = None
+user_recommender = UserRecommender()
 
 
 @asynccontextmanager
@@ -359,6 +381,45 @@ async def get_recommendations(
 
     cache.set(variant_id, k, response_data)
     return RecommendationResponse(**response_data)
+
+
+@eshop.get("/recommend/user/{user_id}", response_model=UserRecommendationResponse)
+def get_user_recommendations(
+    user_id: str,
+    k: int = Query(default=Config.DEFAULT_K, ge=1, le=Config.MAX_K),
+):
+    """Personalised recommendations from the published LightFM model.
+
+    This service has no authentication: call it from the backend, which knows who the
+    user is, and do not expose it to browsers.
+    """
+    start_time = time.time()
+    current = user_recommender.current()
+    if current is None:
+        raise HTTPException(status_code=503, detail="personalized_model_unavailable")
+
+    version, model = current
+    source, results = model.recommend(user_id.strip().lower(), k)
+    return UserRecommendationResponse(
+        user_id=user_id,
+        source=source,
+        model_version=version,
+        data_type=model.metadata.get("data_type", "unknown"),
+        recommendations=[
+            UserRecommendationItem(
+                variant_id=variant_id,
+                score=score,
+                product_id=item.get("product_id"),
+                product_name=item.get("product_name"),
+                category_name=item.get("category_name"),
+                price=item.get("price"),
+                image_path=item.get("primary_image_url"),
+            )
+            for variant_id, score, item in results
+        ],
+        response_time_ms=round((time.time() - start_time) * 1000, 2),
+        total_results=len(results),
+    )
 
 
 @eshop.post("/recommend/by-text", response_model=TextSearchResponse)
